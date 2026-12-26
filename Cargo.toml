@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/reqall-core", "crates/reqall-hive", "crates/reqall"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+
+[workspace.dependencies]
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# The vault: one zstd file per agent session.
+zstd = "0.13"
+# Vault chunks on the wire: standard, padded base64 of zstd bytes.
+base64 = "0.22"
+tempfile = "3"
+# No default features: plain help and plain errors.
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+toml = "1"
+# SO_PEERCRED, getuid and umask without unsafe code.
+rustix = { version = "1", features = ["fs", "net", "process", "system"] }
+thiserror = "2"
+# The hive's web client: blocking, rustls, SOCKS for Tor, a pluggable resolver for the
+# address guard. No gzip: the 2 MiB cap is on the bytes the server sends.
+ureq = { version = "3.5", default-features = false, features = ["rustls", "socks-proxy"] }
+url = "2.5"
+# html5ever-based parsing for reducing pages to readable text.
+scraper = { version = "0.29", default-features = false }
+# scraper's parser, for feeding it a page piece by piece.
+html5ever = "0.40"
+# scraper's tree, for walking a page without recursion.
+ego-tree = "0.11"

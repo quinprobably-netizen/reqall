@@ -1,0 +1,30 @@
+[package]
+name = "reqall-hive"
+description = "The hive of reqall: owns the memory database and serves it on a private Unix socket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# `serve --searxng`: web search and page reading for clients of the hive.
+web = ["dep:ureq", "dep:url", "dep:scraper", "dep:ego-tree", "dep:html5ever"]
+
+[dependencies]
+reqall-core = { path = "../reqall-core" }
+clap.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+sha2.workspace = true
+scraper = { workspace = true, optional = true }
+ego-tree = { workspace = true, optional = true }
+html5ever = { workspace = true, optional = true }
+zstd.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "reqall"
+description = "Shared memory for coding agents, whichever harness they run in"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+web = ["reqall-hive/web"]
+
+[dependencies]
+reqall-core = { path = "../reqall-core" }
+reqall-hive = { path = "../reqall-hive" }
+clap.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+# `reqall vault push`: zstd frames of transcript bytes, base64 on the wire, SHA-256 of the whole.
+zstd.workspace = true
+base64.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
