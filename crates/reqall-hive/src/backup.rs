@@ -338,37 +338,48 @@ pub fn restore(db: &Path, from: &Path, socket: &Path, now: i64) -> Result<String
         ));
     }
     let _alone = keep_others_out(db)?;
-    // The copy is made first, so a failed copy leaves the current database untouched.
-    let partial = with_suffix(db, ".restore-partial");
-    let _ = fs::remove_file(&partial);
+    // Stage inside a brand-new private 0700 directory beside `db` (same filesystem so
+    // `put_in_place` rename stays atomic). This can never collide with `from` (even if `from`
+    // is a symlink or leftover `.restore-partial`) and cleanup removes only files created by
+    // this restore attempt.
+    let stage_dir = create_stage_dir(db, now)?;
+    let partial = stage_dir.join("staged.db");
+    let cleanup_stage = || {
+        let _ = fs::remove_dir_all(&stage_dir);
+    };
 
     let report = if is_compressed(from)? {
-        copy_out(from, true, &partial)?;
-        check_backup(&partial, from).inspect_err(|_| {
-            let _ = fs::remove_file(&partial);
-        })?
+        copy_out(from, true, &partial).inspect_err(|_| cleanup_stage())?;
+        check_backup(&partial, from).inspect_err(|_| cleanup_stage())?
     } else {
-        let report = check_backup(from, from)?;
-        copy_out(from, false, &partial)?;
+        let report = check_backup(from, from).inspect_err(|_| cleanup_stage())?;
+        copy_out(from, false, &partial).inspect_err(|_| cleanup_stage())?;
         report
+    };
+
+    // Migrate, renew copy_id, and completely fold WAL on the staged copy BEFORE replacing the
+    // live database so an older backup never collides with a prior `.before-v5` or strands the
+    // hive mid-restore.
+    let memories = match stage_migrate_and_fold(&partial, from) {
+        Ok(n) => n,
+        Err(e) => {
+            cleanup_stage();
+            return Err(e);
+        }
     };
 
     match put_in_place(db, &partial, socket, now) {
         Ok(mut lines) => {
-            // Open it as the hive will: WAL mode, and any schema migration this build applies.
-            let memories = Store::open(db)
-                .and_then(|mut store| {
-                    store.renew_copy_id()?;
-                    store.memory_count()
-                })
-                .map_err(|e| {
-                    format!(
-                        "{} was put in place from {}, but cannot be opened: {e}\n{}",
-                        db.display(),
-                        from.display(),
-                        lines.join("\n")
-                    )
-                })?;
+            cleanup_stage();
+            // Confirm the final path opens cleanly in WAL mode as the hive will.
+            Store::open(db).map_err(|e| {
+                format!(
+                    "{} was put in place from {}, but cannot be opened: {e}\n{}",
+                    db.display(),
+                    from.display(),
+                    lines.join("\n")
+                )
+            })?;
             lines.insert(
                 0,
                 format!(
@@ -381,9 +392,61 @@ pub fn restore(db: &Path, from: &Path, socket: &Path, now: i64) -> Result<String
             Ok(lines.join("\n"))
         }
         Err(e) => {
-            let _ = fs::remove_file(&partial);
+            cleanup_stage();
             Err(e)
         }
+    }
+}
+
+/// Creates a brand-new mode-0700 staging directory beside `db` on the same filesystem.
+fn create_stage_dir(db: &Path, now: i64) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for attempt in 0..1_000u32 {
+        let cand = with_suffix(db, &format!(".restore-stage-{pid}-{now}-{attempt}"));
+        match DirBuilder::new().mode(0o700).create(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", cand.display())),
+        }
+    }
+    Err(format!(
+        "could not create a staging directory beside {}",
+        db.display()
+    ))
+}
+
+/// Opens the staged restore file, runs any schema migration and copy-id renewal, and requires a
+/// complete WAL checkpoint (`Ok(true)`) before the staged file may replace the live database.
+fn stage_migrate_and_fold(partial: &Path, from: &Path) -> Result<i64, String> {
+    stage_migrate_and_fold_with(partial, from, reqall_core::fold_wal)
+}
+
+fn stage_migrate_and_fold_with(
+    partial: &Path,
+    from: &Path,
+    fold: impl FnOnce(&Path) -> reqall_core::Result<bool>,
+) -> Result<i64, String> {
+    let memories = Store::open(partial)
+        .and_then(|mut store| {
+            store.renew_copy_id()?;
+            store.memory_count()
+        })
+        .map_err(|e| {
+            format!(
+                "{} could not be opened or migrated before restore (current database untouched): {e}",
+                from.display()
+            )
+        })?;
+    match fold(partial) {
+        Ok(true) => Ok(memories),
+        Ok(false) => Err(format!(
+            "cannot fold staged WAL for {} because another connection held it busy (current database untouched)",
+            from.display()
+        )),
+        Err(e) => Err(format!(
+            "cannot fold staged WAL for {} (current database untouched): {e}",
+            from.display()
+        )),
     }
 }
 
@@ -1067,24 +1130,83 @@ mod tests {
         assert_eq!(Store::open(&db).unwrap().memory_count().unwrap(), 1);
     }
 
-    /// The database it replaced is out of the way by then, which the error alone would not say.
+    /// Restoring an older schema backup beside an existing `.before-v5` file migrates the
+    /// staged copy first and succeeds without stranding the hive.
     #[test]
-    fn a_restored_database_that_cannot_be_opened_is_said_to_be_in_place() {
+    fn restoring_an_older_backup_beside_a_prior_migration_copy_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("hive.db");
         put(&mut Store::open(&db).unwrap(), "what is there now");
-        // From before schema 4: opening it begins with a copy, which cannot be made here.
         let older = dir.path().join("older.db");
         backup_to_file(&db, &older).unwrap();
         let mut raw = fs::read(&older).unwrap();
         raw[60..64].copy_from_slice(&3_u32.to_be_bytes());
         fs::write(&older, raw).unwrap();
-        fs::create_dir(with_suffix(&db, ".before-v4")).unwrap();
-        let said = restore(&db, &older, &dir.path().join("hive.sock"), NOW).unwrap_err();
-        assert!(said.contains("could not copy the database"), "{said}");
-        assert!(said.contains("was put in place"), "{said}");
-        let aside = with_suffix(&db, &format!(".before-restore-{}.db", utc_stamp(NOW)));
-        assert!(said.contains(&*aside.to_string_lossy()), "{said}");
+        // A prior migration left a `.before-v5` file (or even an unopenable directory) beside `db`.
+        fs::create_dir(with_suffix(&db, ".before-v5")).unwrap();
+        let said = restore(&db, &older, &dir.path().join("hive.sock"), NOW).unwrap();
+        assert!(said.contains("restored"), "{said}");
+        assert_eq!(Store::open(&db).unwrap().memory_count().unwrap(), 1);
+    }
+
+    /// If staged migration of an older backup fails, the live database and unrelated files
+    /// beside it are left completely untouched.
+    #[test]
+    fn a_staged_migration_failure_leaves_the_live_database_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hive.db");
+        put(&mut Store::open(&db).unwrap(), "what is there now");
+        // An unrelated keep file beside `db` must never be deleted by restore cleanup.
+        let keep = with_suffix(&db, ".restore-partial.before-v5.keep");
+        fs::write(&keep, b"preserve me").unwrap();
+        let older = dir.path().join("older.db");
+        backup_to_file(&db, &older).unwrap();
+        let mut raw = fs::read(&older).unwrap();
+        raw[60..64].copy_from_slice(&3_u32.to_be_bytes());
+        fs::write(&older, raw).unwrap();
+        // Force staged migration failure via a directory blocking `.before-v5` inside staging.
+        let stage_dir = create_stage_dir(&db, NOW).unwrap();
+        let staged = stage_dir.join("staged.db");
+        fs::copy(&older, &staged).unwrap();
+        fs::create_dir(with_suffix(&staged, ".before-v5")).unwrap();
+        let said = stage_migrate_and_fold(&staged, &older).unwrap_err();
+        assert!(said.contains("current database untouched"), "{said}");
+        assert_eq!(Store::open(&db).unwrap().memory_count().unwrap(), 1);
+        assert_eq!(fs::read(&keep).unwrap(), b"preserve me");
+        fs::remove_dir_all(&stage_dir).unwrap();
+    }
+
+    #[test]
+    fn restoring_directly_from_a_leftover_restore_partial_or_symlink_keeps_source_and_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hive.db");
+        put(&mut Store::open(&db).unwrap(), "current note");
+        let backup_src = dir.path().join("source.db");
+        put(&mut Store::open(&backup_src).unwrap(), "recovered note");
+        let partial_src = with_suffix(&db, ".restore-partial");
+        let keep = with_suffix(&db, ".restore-partial.before-v5.keep");
+        fs::write(&keep, b"keep").unwrap();
+        let raw_backup = dir.path().join("raw.db");
+        backup_to_file(&backup_src, &raw_backup).unwrap();
+        std::os::unix::fs::symlink(&raw_backup, &partial_src).unwrap();
+
+        let said = restore(&db, &partial_src, &dir.path().join("hive.sock"), NOW).unwrap();
+        assert!(said.contains("restored"), "{said}");
+        assert!(
+            partial_src.is_symlink(),
+            "source symlink must remain intact"
+        );
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+        assert_eq!(Store::open(&db).unwrap().memory_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn incomplete_staged_wal_fold_refuses_restore_before_swapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("hive.db.restore-partial");
+        put(&mut Store::open(&partial).unwrap(), "staged note");
+        let err = stage_migrate_and_fold_with(&partial, &partial, |_| Ok(false)).unwrap_err();
+        assert!(err.contains("held it busy"), "{err}");
     }
 
     #[test]

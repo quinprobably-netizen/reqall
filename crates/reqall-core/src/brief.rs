@@ -8,7 +8,7 @@ use rusqlite::params;
 
 use crate::quote::QuotedPreference;
 use crate::render::utc_date;
-use crate::scopes::ScopeMatcher;
+use crate::scopes::{ScopeMatcher, is_common_word};
 use crate::sessions::SessionRow;
 use crate::store::{SESSION_COLUMNS, session_from_row};
 use crate::validate::MAX_SCOPE_CHARS;
@@ -53,11 +53,108 @@ const OPENING_CHARS: usize = 160;
 const HANDOFF_RESERVE: usize = 60;
 /// With at least this many characters left, a handoff that does not fit whole is cut.
 const HANDOFF_CUT_MIN: usize = 200;
+/// Characters to target for a second handoff before spending budget on older no-handoff
+/// sessions, so recent handoffs stay readable instead of collapsing to one-line stubs.
+const SECOND_HANDOFF_TARGET: usize = 1_200;
 /// Characters the header leaves free so the body still fits in [`BRIEF_MAX_CHARS`]:
 /// the empty brief's closing line, or a handoff cut down to one line.
 const HEADER_BODY_RESERVE: usize = 480;
 
 const DAY_SECS: i64 = 86_400;
+
+/// Which scope a brief request resolved to, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedScope {
+    pub scope: String,
+    pub matched: Option<String>,
+    pub others: Vec<String>,
+}
+
+/// Chooses the scope for a brief from an explicit `scope`, an opening `message`, and/or the
+/// session's working-directory `project`.
+///
+/// Priority when `scope` is not given explicitly:
+/// 1. Distinctive (non-common-word) scopes or registered aliases named in `message` that hold
+///    live agent/owner notes (or were matched via an explicit alias), earliest mention first.
+/// 2. The session's `project` (cwd), when known to the hive, ahead of incidental common
+///    English words in `message`.
+/// 3. A common-word scope named in `message` only when it holds at least one live handoff
+///    and, if its canonical name contains uppercase letters, matches in exact case.
+///
+/// Otherwise `None` (caller returns the nudge).
+pub fn select_scope(
+    matcher: &ScopeMatcher,
+    message: Option<&str>,
+    scope: Option<&str>,
+    project: Option<&str>,
+) -> Option<SelectedScope> {
+    if let Some(named) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(SelectedScope {
+            scope: matcher.resolve_explicit(named),
+            matched: None,
+            others: Vec::new(),
+        });
+    }
+    let hits = message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|text| matcher.find(text))
+        .unwrap_or_default();
+
+    let mut specific = Vec::new();
+    let mut common = Vec::new();
+    for hit in hits {
+        let stats = matcher.stats(&hit.scope);
+        // Empty ghost scopes and local-model-only scopes have no briefable notes; skip them
+        // unless matched through an explicit alias.
+        if !hit.alias && stats.agent_notes == 0 {
+            continue;
+        }
+        if hit.alias || !is_common_word(&hit.scope) {
+            specific.push(hit);
+        } else {
+            common.push(hit);
+        }
+    }
+
+    if let Some((first, rest)) = specific.split_first() {
+        return Some(SelectedScope {
+            scope: first.scope.clone(),
+            matched: Some(first.word.clone()),
+            others: rest.iter().map(|h| h.scope.clone()).collect(),
+        });
+    }
+
+    if let Some(proj) = project.map(str::trim).filter(|s| !s.is_empty()) {
+        let resolved = matcher.resolve_explicit(proj);
+        if matcher.knows(&resolved) {
+            return Some(SelectedScope {
+                scope: resolved,
+                matched: None,
+                others: Vec::new(),
+            });
+        }
+    }
+
+    for hit in common {
+        let stats = matcher.stats(&hit.scope);
+        if stats.handoffs == 0 {
+            continue;
+        }
+        // A capitalized common-word scope (such as a top-level `Work` directory) must not be
+        // triggered by the lowercase English verb in prose.
+        if hit.scope.chars().any(|c| c.is_ascii_uppercase()) && hit.word != hit.scope {
+            continue;
+        }
+        return Some(SelectedScope {
+            scope: hit.scope,
+            matched: Some(hit.word),
+            others: Vec::new(),
+        });
+    }
+
+    None
+}
 
 /// One built brief.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,9 +298,26 @@ pub fn build_with_matcher(
         });
     }
 
-    // Sessions and preferences are claimed before handoffs. If they already fill the brief,
-    // drop the oldest of them (they are newest-first) until the header and those sections fit
-    // and a handoff's one line still has its reserve.
+    // Prioritize readable recent handoffs over older no-handoff session pointers: keep at
+    // least the newest handoff whole and meaningful room for the second handoff before
+    // spending characters on un-handed-off sessions.
+    if !handoffs.is_empty() {
+        let first_cost = 1 + handoff_block(&handoffs[0]).chars().count();
+        let second_target = handoffs.get(1).map_or(0, |h| {
+            (1 + handoff_block(h).chars().count()).min(SECOND_HANDOFF_TARGET)
+        });
+        let rest_reserve = HANDOFF_RESERVE.saturating_mul(handoffs.len().saturating_sub(2));
+        let desired_room = first_cost + second_target + rest_reserve;
+        while !session_lines.is_empty()
+            && handoff_room(&header, &session_lines, &pref_lines, true) < desired_room
+        {
+            session_lines.pop();
+            session_keys.pop();
+        }
+    }
+
+    // If preferences or remaining sessions still leave less than the per-handoff stub reserve,
+    // trim oldest sessions then oldest preferences until the header and reserve fit.
     let reserve = HANDOFF_RESERVE.saturating_mul(handoffs.len());
     while !fits(
         &header,
@@ -1313,6 +1427,124 @@ mod tests {
         assert!(
             !b.text.contains(&format!("[#{old} ")),
             "the one that did not fit is not in the brief:\n{}",
+            b.text
+        );
+    }
+
+    #[test]
+    fn select_scope_avoids_common_word_and_empty_scope_hijacks() {
+        let mut s = Store::open_in_memory().unwrap();
+        // Capitalized common word with a handoff, local-only common word, empty ghost scope,
+        // and two distinctive project scopes.
+        ho(&mut s, "Work", "t-w", "weekly review", NOW);
+        note(
+            &mut s,
+            Principal::gemma(),
+            Kind::Fact,
+            Some("fork"),
+            "local-only note",
+            NOW,
+        );
+        // Ghost session-only scope (`sync`) has a scope row but zero live notes.
+        s.conn()
+            .execute(
+                "INSERT INTO scopes (name, created) VALUES ('sync', ?1)",
+                [NOW],
+            )
+            .unwrap();
+        note(
+            &mut s,
+            Principal::claude(),
+            Kind::Fact,
+            Some("desktop"),
+            "agent note with no handoff",
+            NOW,
+        );
+        ho(&mut s, "reqall", "t-r", "indexing fix", NOW);
+        ho(&mut s, "harbor-feed", "t-h", "feed sync", NOW);
+        let m = ScopeMatcher::load(&s).unwrap();
+
+        // Distinctive scope later in the sentence beats `Work` and `sync`.
+        let sel = select_scope(
+            &m,
+            Some("let's work on sync and indexing fixes in reqall"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel.scope, "reqall");
+        assert_eq!(sel.matched.as_deref(), Some("reqall"));
+        assert!(sel.others.is_empty());
+
+        // CWD project beats incidental common words (`sync`, `desktop`).
+        let sel = select_scope(
+            &m,
+            Some("help me sync desktop feeds"),
+            None,
+            Some("harbor-feed"),
+        )
+        .unwrap();
+        assert_eq!(sel.scope, "harbor-feed");
+        assert_eq!(sel.matched, None);
+
+        // Generic prose mentioning only empty/local-only/zero-handoff common words nudges.
+        assert_eq!(
+            select_scope(
+                &m,
+                Some("can you help me fork a clean approach to keep my work in sync on desktop"),
+                None,
+                None,
+            ),
+            None
+        );
+
+        // Explicit typo scope resolves safely.
+        let sel = select_scope(&m, None, Some("recall"), None).unwrap();
+        assert_eq!(sel.scope, "reqall");
+    }
+
+    #[test]
+    fn brief_prioritizes_readable_handoffs_over_older_no_handoff_sessions() {
+        let mut s = Store::open_in_memory().unwrap();
+        let body1 = format!("{} newest-end", "detail ".repeat(140));
+        let body2 = format!("{} second-end", "context ".repeat(90));
+        let h2 = ho(&mut s, "harbor", "t-h2", &body2, NOW - DAY);
+        let h1 = ho(&mut s, "harbor", "t-h1", &body1, NOW);
+        let mut typed = Vec::new();
+        for i in 1..=5 {
+            let sid = format!("s{i}");
+            session(
+                &mut s,
+                &sid,
+                Some("harbor"),
+                Some("owner"),
+                "prompt",
+                4,
+                NOW - i * DAY,
+            );
+            typed.push((sid, "a long opening prompt about harbor ".repeat(4)));
+        }
+        let pairs: Vec<(&str, &str)> = typed
+            .iter()
+            .map(|(id, text)| (id.as_str(), text.as_str()))
+            .collect();
+        let sessions = openings(&s, &pairs);
+        let b = build(
+            &s,
+            "harbor",
+            None,
+            &[],
+            &sessions,
+            &Principal::claude(),
+            NOW,
+        )
+        .unwrap();
+        assert!(b.text.chars().count() <= BRIEF_MAX_CHARS);
+        assert_eq!(b.handoff_ids, vec![h1, h2]);
+        assert!(b.text.contains("newest-end"), "newest handoff stays whole");
+        assert!(
+            b.text.contains("context context"),
+            "second handoff keeps readable body rather than collapsing to a stub:\n{}",
             b.text
         );
     }

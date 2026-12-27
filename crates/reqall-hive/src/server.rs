@@ -296,10 +296,23 @@ impl Server {
         }
         match request {
             Request::Ping => Ok(json!("pong")),
-            Request::Recall { mut query } => {
+            Request::Recall { query } => {
                 let mut store = self.store();
                 let matcher = self.scope_matcher(&store)?;
-                query.scope = self.use_scope(&store, query.scope)?;
+                // Preserve the caller's original scope spelling into `recall_with_matcher` so
+                // typo resolution and query-token exemption stay identical to direct core calls.
+                let logged_scope = match query
+                    .scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(s) => Some(
+                        reqall_core::recall::resolve_scope_for_viewer(&store, &matcher, s, viewer)
+                            .map_err(store_error)?,
+                    ),
+                    None => None,
+                };
                 let mut found = recall_with_matcher(&store, &matcher, &query, viewer, now)
                     .map_err(store_error)?;
                 // A client from before kind `handoff` cannot decode one: drop them from the
@@ -312,7 +325,7 @@ impl Server {
                 let read = NewRead {
                     op: "recall",
                     query: Some(&query.text),
-                    scope: query.scope.as_deref().filter(|s| !s.trim().is_empty()),
+                    scope: logged_scope.as_deref(),
                     ids: &ids,
                     chars,
                     ..NewRead::default()
@@ -326,19 +339,15 @@ impl Server {
             } => {
                 let mut store = self.store();
                 memory.scope = self.use_scope(&store, memory.scope)?;
-                let had_scope = memory
-                    .scope
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
                 let (id, duplicate) = match ops::remember(&mut store, memory, author, tainted, now)
                     .map_err(|e| op_error(&e))?
                 {
                     Saved::New(id) => (id, false),
                     Saved::Duplicate(id) => (id, true),
                 };
-                if !duplicate && had_scope {
-                    self.invalidate_scopes();
-                }
+                // Unconditionally invalidate: a global note may supersede a scoped one, and a
+                // duplicate may fold or promote trust counts in `ScopeStats`.
+                self.invalidate_scopes();
                 let kept = store
                     .get(id)
                     .map_err(store_error)?
@@ -352,6 +361,7 @@ impl Server {
             Request::Forget { id, tainted } => {
                 let with = ops::forget_chain(&mut self.store(), id, author, tainted, now)
                     .map_err(|e| op_error(&e))?;
+                self.invalidate_scopes();
                 Ok(json!({ "forgotten": id, "with": with }))
             }
             Request::Show { id } => {
@@ -382,16 +392,15 @@ impl Server {
             }
             Request::Restore { id } => {
                 ops::restore(&mut self.store(), id, author, now).map_err(|e| op_error(&e))?;
+                self.invalidate_scopes();
                 Ok(json!({ "restored": id }))
             }
             Request::Rescope { id, scope } => {
                 let mut store = self.store();
                 let scope = self.use_scope(&store, scope)?;
-                let had_scope = scope.as_deref().is_some_and(|s| !s.trim().is_empty());
                 ops::rescope(&mut store, id, scope, author, now).map_err(|e| op_error(&e))?;
-                if had_scope {
-                    self.invalidate_scopes();
-                }
+                // Moving a note to global (`None`) or between scopes changes `ScopeStats`.
+                self.invalidate_scopes();
                 Ok(json!({ "rescoped": id }))
             }
             Request::Replacements { id } => {
@@ -628,7 +637,7 @@ impl Server {
             Request::Handoffs { scope, limit } => {
                 let store = self.store();
                 let matcher = self.scope_matcher(&store)?;
-                let scope = matcher.resolve(&scope);
+                let scope = matcher.resolve_explicit(&scope);
                 let limit = limit.min(reqall_core::handoff::MAX_HANDOFFS);
                 to_value(
                     store
@@ -1202,27 +1211,13 @@ impl Server {
         let (scope, matched, others, rows, matcher) = {
             let mut store = self.store();
             let matcher = self.scope_matcher(&store)?;
-            let (scope, matched, others) = match named {
-                Some(scope) => (Some(matcher.resolve(&scope)), None, Vec::new()),
-                None => {
-                    let found = matcher.find(message.as_deref().unwrap_or(""));
-                    match found.as_slice() {
-                        // A project the hive has nothing about gets the nudge, not an empty brief.
-                        [] => {
-                            let known = project
-                                .map(|name| matcher.resolve(&name))
-                                .filter(|scope| matcher.knows(scope));
-                            (known, None, Vec::new())
-                        }
-                        [first, rest @ ..] => (
-                            Some(first.scope.clone()),
-                            Some(first.word.clone()),
-                            rest.iter().map(|hit| hit.scope.clone()).collect(),
-                        ),
-                    }
-                }
-            };
-            let Some(scope) = scope else {
+            let selected = brief::select_scope(
+                &matcher,
+                message.as_deref(),
+                named.as_deref(),
+                project.as_deref(),
+            );
+            let Some(selected) = selected else {
                 let (text, ids) =
                     brief::nudge(&store, self.vault.is_none(), viewer).map_err(store_error)?;
                 let reply = BriefReply {
@@ -1247,8 +1242,15 @@ impl Server {
                 );
                 return to_value(reply);
             };
-            let rows = brief::candidates_for(&store, now, Some(&scope)).map_err(store_error)?;
-            (scope, matched, others, rows, matcher)
+            let rows =
+                brief::candidates_for(&store, now, Some(&selected.scope)).map_err(store_error)?;
+            (
+                selected.scope,
+                selected.matched,
+                selected.others,
+                rows,
+                matcher,
+            )
         };
         // The store lock ended with the block above. Openings read vault files, and only
         // until the brief has its sessions.

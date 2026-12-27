@@ -56,6 +56,43 @@ pub fn match_scopes(store: &Store, text: &str) -> Result<Vec<ScopeMatch>> {
     Ok(ScopeMatcher::load(store)?.find(text))
 }
 
+/// Per-scope live note counts used to distinguish populated scopes from empty/local-only ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopeStats {
+    pub live_notes: u32,
+    pub agent_notes: u32,
+    pub handoffs: u32,
+}
+
+/// High-frequency everyday English words that frequently appear as incidental prose in
+/// session-opening messages. When a scope shares one of these names (and was not matched
+/// through an explicit alias), more specific scopes and the session's working-directory
+/// project take precedence over it in automatic brief selection. Sorted for binary search.
+const COMMON_SCOPE_WORDS: &[&str] = &[
+    "agent", "agents", "app", "apps", "audio", "backup", "backups", "bar", "base", "bench",
+    "board", "box", "branch", "bridge", "browser", "build", "builds", "cache", "card", "chat",
+    "check", "client", "clip", "clips", "clock", "code", "color", "config", "core", "data",
+    "debug", "design", "desktop", "diff", "disk", "display", "dock", "docs", "drive", "driver",
+    "edit", "editor", "fan", "fans", "feed", "feeds", "file", "files", "fix", "fleet", "folder",
+    "font", "fonts", "fork", "game", "games", "guard", "hardware", "home", "host", "image",
+    "images", "index", "kernel", "key", "keys", "lab", "link", "links", "linux", "list", "local",
+    "lock", "log", "logs", "mail", "main", "media", "memory", "menu", "merge", "mobile", "model",
+    "models", "mount", "music", "net", "network", "node", "note", "notes", "panel", "patch",
+    "path", "phone", "pipe", "plan", "plans", "player", "pool", "port", "power", "project",
+    "prompt", "prompts", "proxy", "python", "query", "queue", "radio", "read", "recall", "relay",
+    "repo", "review", "route", "run", "rust", "screen", "script", "scripts", "search", "server",
+    "session", "setup", "shell", "skill", "skills", "socket", "sound", "start", "stop", "store",
+    "stream", "style", "sync", "system", "tab", "tabs", "temp", "terminal", "test", "tests",
+    "theme", "themes", "thread", "tool", "tools", "track", "tunnel", "turn", "turns", "tv",
+    "update", "video", "voice", "watch", "web", "window", "work", "worker", "write",
+];
+
+/// Whether `scope` is a common everyday English word (case-insensitive).
+pub fn is_common_word(scope: &str) -> bool {
+    let lower = scope.trim().to_ascii_lowercase();
+    COMMON_SCOPE_WORDS.binary_search(&lower.as_str()).is_ok()
+}
+
 /// The scopes and aliases read once, to match many texts as [`match_scopes`] does.
 pub struct ScopeMatcher {
     candidates: Vec<Candidate>,
@@ -68,6 +105,8 @@ pub struct ScopeMatcher {
     alias_to_scope: HashMap<String, String>,
     /// Folded needle strings grouped by canonical scope for fast pre-filtering in [`names`](Self::names).
     scope_needles: HashMap<String, Vec<String>>,
+    /// Live note/handoff counts per canonical scope.
+    scope_stats: HashMap<String, ScopeStats>,
 }
 
 #[derive(Default)]
@@ -137,6 +176,8 @@ impl ScopeMatcher {
             nodes[node_idx].hits.push(cand_idx);
         }
 
+        let scope_stats = load_scope_stats(store.conn())?;
+
         Ok(Self {
             candidates: candidates_kept,
             nodes,
@@ -144,7 +185,99 @@ impl ScopeMatcher {
             exact_scopes,
             alias_to_scope,
             scope_needles,
+            scope_stats,
         })
+    }
+
+    /// Live note and handoff counts for `scope`.
+    pub fn stats(&self, scope: &str) -> ScopeStats {
+        self.scope_stats.get(scope).copied().unwrap_or_default()
+    }
+
+    /// Resolves an explicit scope name passed by a caller (e.g. `brief(scope)` or
+    /// `recall(scope)`). Exact scope names and registered aliases always win first. When the
+    /// asked name is completely unknown, falls back to a unique populated scope (with at least
+    /// one live agent/owner note) matching after removing hyphens/underscores (e.g. `t3code` ->
+    /// `t3-code`), or within Damerau-Levenshtein edit distance 1 for names of at least 5
+    /// characters (e.g. `recall` -> `reqall`). Ambiguous matches are never guessed.
+    pub fn resolve_explicit(&self, name: &str) -> String {
+        let resolved = self.resolve(name);
+        if self.exact_scopes.contains(&resolved) {
+            return resolved;
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return resolved;
+        }
+        self.resolve_fuzzy_populated(trimmed).unwrap_or(resolved)
+    }
+
+    /// If `token` (>= 5 characters, not already a known scope or alias) uniquely matches one
+    /// populated scope (`agent_notes > 0`) after separator folding or at Damerau-Levenshtein
+    /// edit distance 1, returns that canonical scope name. Used for rescuing `df = 0` query
+    /// typos without ever perturbing known words.
+    pub fn resolve_typo_scope(&self, token: &str) -> Option<String> {
+        let trimmed = token.trim();
+        if trimmed.chars().count() < 5 {
+            return None;
+        }
+        let resolved = self.resolve(trimmed);
+        if self.exact_scopes.contains(&resolved) {
+            return None;
+        }
+        self.resolve_fuzzy_populated(trimmed)
+    }
+
+    fn resolve_fuzzy_populated(&self, trimmed: &str) -> Option<String> {
+        let populated = || {
+            self.exact_scopes
+                .iter()
+                .filter(|s| self.stats(s).agent_notes > 0)
+        };
+        // 1. Separator-folded exact match (`foo_bar` / `foobar` -> `foo-bar`).
+        let folded = strip_separators(trimmed);
+        if folded.len() >= 3 {
+            let mut found: Option<&String> = None;
+            let mut ambiguous = false;
+            for scope in populated() {
+                if strip_separators(scope) == folded {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(scope);
+                }
+            }
+            if ambiguous {
+                return None;
+            }
+            if let Some(scope) = found {
+                return Some(scope.clone());
+            }
+        }
+        // 2. Unique Damerau-Levenshtein distance-1 match for longer names (>= 5 chars).
+        let asked_chars: Vec<char> = trimmed.to_lowercase().chars().collect();
+        if asked_chars.len() >= 5 {
+            let mut found: Option<&String> = None;
+            let mut ambiguous = false;
+            for scope in populated() {
+                let sc_chars: Vec<char> = scope.to_lowercase().chars().collect();
+                if sc_chars.len() >= 5 && is_edit_distance_one(&asked_chars, &sc_chars) {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(scope);
+                }
+            }
+            if ambiguous {
+                return None;
+            }
+            if let Some(scope) = found {
+                return Some(scope.clone());
+            }
+        }
+        None
     }
 
     /// Resolves `name` as [`resolve_scope`] does, without querying SQLite.
@@ -515,6 +648,81 @@ fn word_bounded(chars: &[char], start: usize, end: usize) -> bool {
     (start == 0 || !is_word(chars[start - 1])) && (end == chars.len() || !is_word(chars[end]))
 }
 
+/// Live, non-replaced note counts per scope (shared notes only so private notes never leak
+/// into scope selection).
+fn load_scope_stats(conn: &Connection) -> Result<HashMap<String, ScopeStats>> {
+    let mut stmt = conn.prepare(
+        "SELECT scope, \
+                count(*), \
+                sum(CASE WHEN trust IN ('agent', 'owner') THEN 1 ELSE 0 END), \
+                sum(CASE WHEN kind = 'handoff' AND trust IN ('agent', 'owner') THEN 1 ELSE 0 END) \
+         FROM memories \
+         WHERE deleted = 0 AND private = 0 AND scope IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM memories newer \
+                           WHERE newer.supersedes = memories.id AND newer.deleted = 0) \
+         GROUP BY scope",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            ScopeStats {
+                live_notes: r.get::<_, i64>(1)?.max(0) as u32,
+                agent_notes: r.get::<_, i64>(2)?.max(0) as u32,
+                handoffs: r.get::<_, i64>(3)?.max(0) as u32,
+            },
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (name, stats) = row?;
+        out.insert(name, stats);
+    }
+    Ok(out)
+}
+
+fn strip_separators(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `a` and `b` are within Damerau-Levenshtein distance 1 (single substitution,
+/// insertion, deletion, or adjacent transposition), assuming `a != b`.
+fn is_edit_distance_one(a: &[char], b: &[char]) -> bool {
+    if a == b {
+        return false;
+    }
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        let diffs: Vec<usize> = (0..la).filter(|&i| a[i] != b[i]).collect();
+        match diffs.as_slice() {
+            [_] => true,
+            [i, j] if *j == *i + 1 => a[*i] == b[*j] && a[*j] == b[*i],
+            _ => false,
+        }
+    } else {
+        let (short, long) = if la < lb { (a, b) } else { (b, a) };
+        let (mut i, mut j) = (0, 0);
+        let mut skipped = false;
+        while i < short.len() && j < long.len() {
+            if short[i] == long[j] {
+                i += 1;
+                j += 1;
+            } else if skipped {
+                return false;
+            } else {
+                skipped = true;
+                j += 1;
+            }
+        }
+        true
+    }
+}
+
 fn candidates(conn: &Connection) -> Result<Vec<Candidate>> {
     let names: Vec<String> = {
         let mut stmt = conn.prepare("SELECT name FROM scopes")?;
@@ -847,5 +1055,35 @@ mod tests {
         assert!(m.names(sample, "reqall-view"));
         assert!(m.names(sample, "gamebox"));
         assert!(!m.names(sample, "unknown"));
+    }
+
+    #[test]
+    fn explicit_scope_resolves_unique_separator_or_typo_without_blurring_real_scopes() {
+        let s = store_with(&[
+            "reqall",
+            "t3-code",
+            "flint",
+            "splint",
+            "plaque",
+            "claque",
+            "north-star",
+            "north__star",
+        ]);
+        let m = ScopeMatcher::load(&s).unwrap();
+        // Exact populated scopes never blur into each other.
+        assert_eq!(m.resolve_explicit("flint"), "flint");
+        assert_eq!(m.resolve_explicit("splint"), "splint");
+        assert_eq!(m.resolve_explicit("plaque"), "plaque");
+        assert_eq!(m.resolve_explicit("claque"), "claque");
+        // Unique distance-1 typo and separator-folded spelling resolve cleanly.
+        assert_eq!(m.resolve_explicit("recall"), "reqall");
+        assert_eq!(m.resolve_explicit("t3code"), "t3-code");
+        assert_eq!(m.resolve_explicit("t3_code"), "t3-code");
+        // Ambiguous separator folding must return unresolved rather than falling through to edit distance.
+        assert_eq!(m.resolve_explicit("northstar"), "northstar");
+        // Ambiguous distance-1 (matches both plaque and claque) stays unchanged.
+        assert_eq!(m.resolve_explicit("blaque"), "blaque");
+        // Completely unrelated scope stays unchanged.
+        assert_eq!(m.resolve_explicit("harbor"), "harbor");
     }
 }

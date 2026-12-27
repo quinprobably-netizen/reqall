@@ -13,12 +13,13 @@ use crate::{Author, Error, Kind, Memory, NewMemory, Principal, Result, Trust};
 /// Stamped into a new database as `PRAGMA user_version`. Bump it with any schema change
 /// and add a migration; a file with another nonzero version is refused, not guessed at.
 /// Version 3 added `sessions`; files at 1 and 2 gain it on open. Version 4 added the read log,
-/// scopes, aliases, quotes and two `sessions` columns; an older file is copied first.
-const SCHEMA_VERSION: i64 = 4;
+/// scopes, aliases, quotes and two `sessions` columns; an older file is copied first. Version 5
+/// switches the FTS5 indexes to `porter unicode61` and rebuilds them on open.
+const SCHEMA_VERSION: i64 = 5;
 
-/// The copy `Store::open` makes of a file at version 1..=3 before changing it: the file's own
+/// The copy `Store::open` makes of a file at version 1..=4 before changing it: the file's own
 /// name with this added, in the same directory, mode 0600.
-pub const BEFORE_V4_SUFFIX: &str = ".before-v4";
+pub const BEFORE_V5_SUFFIX: &str = ".before-v5";
 
 /// The longest chain of replaced notes a forget follows.
 pub const MAX_CHAIN: usize = 64;
@@ -65,7 +66,7 @@ CREATE INDEX IF NOT EXISTS memories_live_review_by
     ON memories(review_by, id) WHERE deleted = 0 AND review_by IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-    text, tags, content='memories', content_rowid='id'
+    text, tags, content='memories', content_rowid='id', tokenize='porter unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
@@ -105,7 +106,7 @@ CREATE INDEX IF NOT EXISTS session_turns_lookup ON session_turns(harness, sessio
 CREATE INDEX IF NOT EXISTS session_turns_ts ON session_turns(ts DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS session_turns_fts USING fts5(
-    text, content='session_turns', content_rowid='id'
+    text, content='session_turns', content_rowid='id', tokenize='porter unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS session_turns_ai AFTER INSERT ON session_turns BEGIN
@@ -422,7 +423,7 @@ fn immutable_uri(path: &Path) -> String {
     uri
 }
 
-/// The `user_version` of the database at `path`, read without changing anything there.
+/// Checks that `path` is a valid SQLite database and reads its `user_version` without changing it.
 fn version_of_copy(path: &Path) -> std::result::Result<i64, String> {
     let conn = Connection::open_with_flags(
         immutable_uri(path),
@@ -438,17 +439,64 @@ fn version_of_copy(path: &Path) -> std::result::Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Whether `a` and `b` have byte-for-byte identical contents.
+fn files_identical(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let ma = std::fs::metadata(a)?;
+    let mb = std::fs::metadata(b)?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = std::fs::File::open(a)?;
+    let mut fb = std::fs::File::open(b)?;
+    let mut ba = [0u8; 8192];
+    let mut bb = [0u8; 8192];
+    loop {
+        let na = fa.read(&mut ba)?;
+        if na == 0 {
+            return Ok(true);
+        }
+        fb.read_exact(&mut bb[..na])?;
+        if ba[..na] != bb[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Whether a non-empty WAL sits beside `path` or its canonical symlink target, meaning the
+/// main database file's bytes alone do not hold the whole committed state.
+fn has_nonempty_wal(path: &Path) -> bool {
+    let wal_nonempty = |p: &Path| {
+        let mut wal = p.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::metadata(std::path::PathBuf::from(wal)).is_ok_and(|m| m.len() > 0)
+    };
+    if wal_nonempty(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && canon != path
+        && wal_nonempty(&canon)
+    {
+        return true;
+    }
+    false
+}
+
 /// How long the copy waits on a source another process holds locked before it gives up.
 const COPY_BUSY_LIMIT: Duration = Duration::from_secs(10);
 
-/// Copies the file `conn` has open, at schema version `found`, to `<path>.before-v4` with
+/// Copies the file `conn` has open, at schema version `found`, to `<path>.before-v5` with
 /// SQLite's online backup, mode 0600, and checks the copy reads back at the same version.
 ///
-/// The copy is written to `<path>.before-v4.partial` and renamed into place once it reads
-/// back, so a file at the final name is always whole; a `.partial` left by a run that was
-/// killed is removed and made again. A copy already at the final name from an earlier attempt
-/// is kept when it is a regular file of its own (not a link to the database) and a database
-/// below version 4. Anything else there refuses the migration.
+/// The copy is written to `<target>.partial` and renamed into place once it reads back, so a
+/// file at the final name is always whole; a `.partial` left by a run that was killed is
+/// removed and made again. An existing `<path>.before-v5` is reused ONLY when it is a regular
+/// file of its own (not a link to the database), no non-empty WAL sits beside `path`, and its
+/// bytes are identical to `path`. When `<path>.before-v5` holds another valid SQLite database
+/// (e.g. from an earlier migration or a different database), it is preserved untouched and a
+/// fresh verified copy is written to the first free `<path>.before-v5.<n>` sibling. Anything
+/// else there (a directory, link to `path`, or non-database file) refuses the migration.
 fn copy_before_migration(conn: &Connection, path: &Path, found: i64) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let fail = |why: String| Error::PreMigrationCopy(why);
@@ -457,8 +505,7 @@ fn copy_before_migration(conn: &Connection, path: &Path, found: i64) -> Result<(
         name.push(suffix);
         std::path::PathBuf::from(name)
     };
-    let copy = beside(BEFORE_V4_SUFFIX);
-    let partial = beside(&format!("{BEFORE_V4_SUFFIX}.partial"));
+    let mut copy = beside(BEFORE_V5_SUFFIX);
     if let Ok(there) = std::fs::symlink_metadata(&copy) {
         if !there.file_type().is_file() {
             return Err(fail(format!(
@@ -473,18 +520,46 @@ fn copy_before_migration(conn: &Connection, path: &Path, found: i64) -> Result<(
                 copy.display()
             )));
         }
-        return match version_of_copy(&copy) {
-            Ok(v) if (1..SCHEMA_VERSION).contains(&v) => Ok(()),
-            Ok(v) => Err(fail(format!(
-                "{} is there already, at schema version {v}",
-                copy.display()
-            ))),
-            Err(e) => Err(fail(format!(
-                "{} is there already and is not a database: {e}",
-                copy.display()
-            ))),
-        };
+        match version_of_copy(&copy) {
+            Ok(v) => {
+                if v == found
+                    && !has_nonempty_wal(path)
+                    && !has_nonempty_wal(&copy)
+                    && files_identical(path, &copy).unwrap_or(false)
+                {
+                    return Ok(());
+                }
+                // Preserve the existing recovery database untouched and allocate a fresh
+                // collision-free sibling name for this migration's verified backup.
+                let mut chosen = None;
+                for n in 1..=10_000u32 {
+                    let cand = beside(&format!("{BEFORE_V5_SUFFIX}.{n}"));
+                    if std::fs::symlink_metadata(&cand).is_err() {
+                        chosen = Some(cand);
+                        break;
+                    }
+                }
+                copy = chosen.ok_or_else(|| {
+                    fail(format!(
+                        "too many existing {} copies beside {}",
+                        BEFORE_V5_SUFFIX,
+                        path.display()
+                    ))
+                })?;
+            }
+            Err(e) => {
+                return Err(fail(format!(
+                    "{} is there already and is not a database: {e}",
+                    copy.display()
+                )));
+            }
+        }
     }
+    let partial = {
+        let mut name = copy.as_os_str().to_owned();
+        name.push(".partial");
+        std::path::PathBuf::from(name)
+    };
     match std::fs::symlink_metadata(&partial) {
         Ok(left) if left.file_type().is_file() => {
             std::fs::remove_file(&partial).map_err(|e| {
@@ -577,7 +652,7 @@ fn forget_what_was_asked(conn: &Connection) -> Result<()> {
 
 impl Store {
     /// Opens (creating if needed) the database at `path` in WAL mode.
-    /// A file at an older schema version is first copied beside itself (`BEFORE_V4_SUFFIX`);
+    /// A file at an older schema version is first copied beside itself (`BEFORE_V5_SUFFIX`);
     /// when that copy cannot be made, nothing is changed. Nor is another program's database.
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
@@ -655,19 +730,48 @@ impl Store {
                 }
             }
         }
+        // Older schema versions used the default unicode61 FTS5 tokenizer; `CREATE VIRTUAL TABLE
+        // IF NOT EXISTS` would preserve the old tokenizer, so recreate and rebuild both indexes
+        // inside the migration transaction. Triggers on the content tables survive the drop.
+        let rebuild_fts = (1..SCHEMA_VERSION).contains(&found);
+        if rebuild_fts {
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS memories_fts; DROP TABLE IF EXISTS session_turns_fts;",
+            )?;
+        }
         tx.execute_batch(SCHEMA)?;
+        if rebuild_fts {
+            tx.execute_batch(
+                "INSERT INTO memories_fts(memories_fts) VALUES('rebuild'); \
+                 INSERT INTO session_turns_fts(session_turns_fts) VALUES('rebuild');",
+            )?;
+        }
         if found < SCHEMA_VERSION {
-            // Every scope a live note or a session's project names, dated by its earliest note.
+            // Every scope a live shared note or a session's project names, dated by its earliest
+            // note. Private-only scopes are left out so another agent's private notes never expose
+            // a scope name through the shared matcher.
             tx.execute(
                 "INSERT OR IGNORE INTO scopes (name, created) \
                  SELECT scope, min(created) FROM memories \
-                 WHERE scope IS NOT NULL AND deleted = 0 GROUP BY scope",
+                 WHERE scope IS NOT NULL AND deleted = 0 AND private = 0 GROUP BY scope",
                 [],
             )?;
             tx.execute(
                 "INSERT OR IGNORE INTO scopes (name, created) \
                  SELECT project, coalesce(min(first_ts), CAST(strftime('%s', 'now') AS INTEGER)) \
                  FROM sessions WHERE project IS NOT NULL GROUP BY project",
+                [],
+            )?;
+            // Reconcile legacy scope rows from v4 that belonged exclusively to private notes
+            // (preserving any scope backed by live shared notes, session projects, or aliases).
+            tx.execute(
+                "DELETE FROM scopes \
+                 WHERE NOT EXISTS ( \
+                     SELECT 1 FROM memories \
+                     WHERE scope = scopes.name AND deleted = 0 AND private = 0 \
+                 ) \
+                 AND NOT EXISTS (SELECT 1 FROM sessions WHERE project = scopes.name) \
+                 AND NOT EXISTS (SELECT 1 FROM aliases WHERE scope = scopes.name)",
                 [],
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -759,7 +863,9 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        if let Some(scope) = &m.scope {
+        if !m.private
+            && let Some(scope) = &m.scope
+        {
             add_scope(&tx, scope, now)?;
         }
         let stored = Memory {
@@ -789,6 +895,19 @@ impl Store {
         Ok(id)
     }
 
+    /// Whether `viewer` can see at least one live (non-deleted, non-superseded) memory filed
+    /// directly under `scope`. Uses `memories_live_scope_created` and preserves visibility rules
+    /// so an author's private-only scope is never redirected by fuzzy scope resolution.
+    pub(crate) fn viewer_has_live_scope(&self, scope: &str, viewer: &Principal) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM memories \
+             WHERE {} AND scope = ?3 LIMIT 1)",
+            crate::recall::VISIBLE_AND_LIVE
+        );
+        let mut stmt = self.conn().prepare_cached(&sql)?;
+        Ok(stmt.query_row(params![viewer, viewer.is_owner(), scope], |r| r.get(0))?)
+    }
+
     /// The memory with this id, deleted or not.
     pub fn get(&self, id: i64) -> Result<Option<Memory>> {
         let sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1");
@@ -812,6 +931,20 @@ impl Store {
         )?;
         if changed == 0 {
             return Ok(false);
+        }
+        // Restoring a forgotten shared note re-registers its scope if migration or cleanup had
+        // removed a scope that previously held only deleted notes.
+        if !deleted {
+            let row: Option<(Option<String>, bool)> = tx
+                .query_row(
+                    "SELECT scope, private FROM memories WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((Some(scope), false)) = row {
+                add_scope(&tx, &scope, now)?;
+            }
         }
         append_log(
             &tx,
@@ -961,14 +1094,14 @@ impl Store {
         now: i64,
     ) -> Result<bool> {
         let tx = self.conn.transaction()?;
-        let row: Option<(Kind, Option<String>, Option<String>)> = tx
+        let row: Option<(Kind, Option<String>, Option<String>, bool)> = tx
             .query_row(
-                "SELECT kind, session, scope FROM memories WHERE id = ?1 AND deleted = 0",
+                "SELECT kind, session, scope, private FROM memories WHERE id = ?1 AND deleted = 0",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((kind, session, from)) = row else {
+        let Some((kind, session, from, private)) = row else {
             return Ok(false);
         };
         let session = session.filter(|s| kind == Kind::Handoff && !s.is_empty());
@@ -983,7 +1116,7 @@ impl Store {
             )?
             .query_map(params![id, Kind::Handoff, session, from], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        if let Some(scope) = scope {
+        if !private && let Some(scope) = scope {
             add_scope(&tx, scope, now)?;
         }
         for moved in std::iter::once(id).chain(older) {
@@ -1656,8 +1789,8 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
         let dir = tempfile::tempdir().unwrap();
         let path = v3_file(dir.path());
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&path), 4);
-        let copy = dir.path().join("hive.db.before-v4");
+        assert_eq!(user_version(&path), 5);
+        let copy = dir.path().join("hive.db.before-v5");
         assert_eq!(user_version(&copy), 3);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
@@ -1705,12 +1838,193 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
     fn a_copy_that_is_already_there_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = v3_file(dir.path());
-        let copy = dir.path().join("hive.db.before-v4");
+        let copy = dir.path().join("hive.db.before-v5");
         std::fs::copy(&path, &copy).unwrap();
         let before = std::fs::read(&copy).unwrap();
         drop(Store::open(&path).unwrap());
         assert_eq!(std::fs::read(&copy).unwrap(), before);
-        assert_eq!(user_version(&path), 4);
+        assert_eq!(user_version(&path), 5);
+    }
+
+    #[test]
+    fn a_non_identical_existing_copy_is_preserved_and_a_fresh_backup_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = v3_file(dir.path());
+        let copy = dir.path().join("hive.db.before-v5");
+        // Another database at version 3 with identical row count/ids but different note text:
+        // must be preserved untouched while a fresh verified backup is created beside it.
+        std::fs::copy(&path, &copy).unwrap();
+        rusqlite::Connection::open(&copy)
+            .unwrap()
+            .execute(
+                "UPDATE memories SET text = 'different historical text' WHERE id = 7",
+                [],
+            )
+            .unwrap();
+        let existing_bytes = std::fs::read(&copy).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&path), 5);
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            existing_bytes,
+            "existing recovery copy must be preserved untouched"
+        );
+        let fresh = dir.path().join("hive.db.before-v5.1");
+        assert!(
+            fresh.is_file(),
+            "fresh collision-free backup must be written"
+        );
+        assert_eq!(user_version(&fresh), 3);
+        let fresh_text: String = rusqlite::Connection::open(&fresh)
+            .unwrap()
+            .query_row("SELECT text FROM memories WHERE id = 7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fresh_text, "Gemma runs on gamebox");
+        drop(store);
+    }
+
+    #[test]
+    fn v4_migration_reconciles_legacy_private_only_scopes_while_preserving_shared_and_aliased() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v4.db");
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.insert(
+                &NewMemory {
+                    scope: Some("harbor".into()),
+                    ..mem("shared harbor note")
+                },
+                &author(Principal::claude()),
+                Trust::Agent,
+                None,
+                NOW,
+            )
+            .unwrap();
+            s.insert(
+                &NewMemory {
+                    scope: Some("harobr".into()),
+                    private: true,
+                    ..mem("private gemma note")
+                },
+                &author(Principal::gemma()),
+                Trust::LocalModel,
+                None,
+                NOW,
+            )
+            .unwrap();
+            // Simulate legacy v4 schema having registered the private-only scope in `scopes`.
+            s.conn()
+                .execute(
+                    "INSERT OR IGNORE INTO scopes (name, created) VALUES ('harobr', ?1)",
+                    [NOW],
+                )
+                .unwrap();
+            s.conn().pragma_update(None, "user_version", 4).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&path), 5);
+        let listed: Vec<String> = crate::scopes::scopes(&store)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(listed, vec!["harbor"]);
+    }
+
+    #[test]
+    fn undeleting_a_shared_note_after_migration_reregisters_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forgotten-v4.db");
+        let forgotten_id;
+        {
+            let mut s = Store::open(&path).unwrap();
+            forgotten_id = s
+                .insert(
+                    &NewMemory {
+                        scope: Some("lantern".into()),
+                        ..mem("shared lantern note")
+                    },
+                    &author(Principal::claude()),
+                    Trust::Agent,
+                    None,
+                    NOW,
+                )
+                .unwrap();
+            s.soft_delete(forgotten_id, &author(Principal::claude()), NOW + 1)
+                .unwrap();
+            s.conn().pragma_update(None, "user_version", 4).unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert!(
+            crate::scopes::scopes(&store)
+                .unwrap()
+                .iter()
+                .all(|s| s.name != "lantern")
+        );
+        assert!(
+            store
+                .undelete(forgotten_id, &author(Principal::claude()), NOW + 2)
+                .unwrap()
+        );
+        assert!(
+            crate::scopes::scopes(&store)
+                .unwrap()
+                .iter()
+                .any(|s| s.name == "lantern")
+        );
+    }
+
+    #[test]
+    fn existing_copy_with_nonempty_wal_or_symlinked_source_wal_triggers_fresh_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = v3_file(dir.path());
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let copy = dir.path().join("link.db.before-v5");
+        std::fs::copy(&real, &copy).unwrap();
+        // Put a non-empty WAL beside the symlink target (`real`) so `link`'s main file bytes
+        // match `copy` even though uncommitted WAL state sits beside `real`.
+        std::fs::write(dir.path().join("hive.db-wal"), b"nonempty-wal-bytes").unwrap();
+        assert!(super::has_nonempty_wal(&link));
+        std::fs::remove_file(dir.path().join("hive.db-wal")).unwrap();
+        // Also verify a non-empty WAL beside `copy` itself forces a fresh `.before-v5.1` copy.
+        std::fs::write(dir.path().join("link.db.before-v5-wal"), b"copy-wal").unwrap();
+        let _store = Store::open(&link).unwrap();
+        assert!(dir.path().join("link.db.before-v5.1").is_file());
+    }
+
+    #[test]
+    fn fold_wal_reports_false_when_a_reader_blocks_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let mut s = Store::open(&path).unwrap();
+        s.insert(
+            &mem("initial"),
+            &author(Principal::claude()),
+            Trust::Agent,
+            None,
+            NOW,
+        )
+        .unwrap();
+        // Hold a read transaction on the earlier WAL snapshot, then append a new write.
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM memories;")
+            .unwrap();
+        s.insert(
+            &mem("later"),
+            &author(Principal::claude()),
+            Trust::Agent,
+            None,
+            NOW + 1,
+        )
+        .unwrap();
+        drop(s);
+        assert!(!super::fold_wal(&path).unwrap());
+        reader.execute_batch("COMMIT;").unwrap();
+        assert!(super::fold_wal(&path).unwrap());
     }
 
     #[test]
@@ -1718,7 +2032,7 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
         let dir = tempfile::tempdir().unwrap();
         let path = v3_file(dir.path());
         // A directory where the copy would go: the backup cannot be written.
-        std::fs::create_dir(dir.path().join("hive.db.before-v4")).unwrap();
+        std::fs::create_dir(dir.path().join("hive.db.before-v5")).unwrap();
         assert!(matches!(
             Store::open(&path),
             Err(Error::PreMigrationCopy(_))
@@ -1730,7 +2044,7 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
     fn a_link_where_the_copy_would_go_is_refused_and_the_file_is_not_changed() {
         let dir = tempfile::tempdir().unwrap();
         let path = v3_file(dir.path());
-        let copy = dir.path().join("hive.db.before-v4");
+        let copy = dir.path().join("hive.db.before-v5");
         // A symlink to the database itself: "keeping" it would leave no copy at all.
         std::os::unix::fs::symlink(&path, &copy).unwrap();
         assert!(matches!(
@@ -1753,12 +2067,12 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
         let dir = tempfile::tempdir().unwrap();
         let path = v3_file(dir.path());
         // What a run killed in the middle of the copy leaves.
-        let partial = dir.path().join("hive.db.before-v4.partial");
+        let partial = dir.path().join("hive.db.before-v5.partial");
         std::fs::write(&partial, b"SQLite format 3\0 cut short").unwrap();
         drop(Store::open(&path).unwrap());
-        assert_eq!(user_version(&dir.path().join("hive.db.before-v4")), 3);
+        assert_eq!(user_version(&dir.path().join("hive.db.before-v5")), 3);
         assert!(!partial.exists());
-        assert_eq!(user_version(&path), 4);
+        assert_eq!(user_version(&path), 5);
     }
 
     /// `--db` takes any path. Another program's database would get this store's tables and lose
@@ -1767,7 +2081,7 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
     #[test]
     fn another_programs_database_is_refused_and_stays_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
-        for version in [0, 3, 4] {
+        for version in [0, 3, 4, 5] {
             let path = dir.path().join(format!("app-{version}.db"));
             let app = rusqlite::Connection::open(&path).unwrap();
             app.execute_batch(&format!(
@@ -1781,21 +2095,120 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
             assert!(matches!(super::inspect_file(&path), Err(Error::NotAStore)));
             assert!(std::fs::read(&path).unwrap() == before, "{version}");
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
         // An empty file is as good as none.
         let empty = dir.path().join("empty.db");
         std::fs::write(&empty, "").unwrap();
         drop(Store::open(&empty).unwrap());
-        assert_eq!(user_version(&empty), 4);
+        assert_eq!(user_version(&empty), 5);
     }
 
     #[test]
-    fn a_new_file_and_a_file_at_version_4_make_no_copy() {
+    fn a_new_file_and_a_file_at_version_5_make_no_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.db");
         drop(Store::open(&path).unwrap());
         drop(Store::open(&path).unwrap());
-        assert!(!dir.path().join("new.db.before-v4").exists());
+        assert!(!dir.path().join("new.db.before-v5").exists());
+    }
+
+    #[test]
+    fn a_version_4_file_rebuilds_fts_with_porter_and_keeps_triggers_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        // Build a v4 database with the legacy unicode61 FTS5 tables.
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.insert(
+                &new_memory("The daemon runs configured jobs cleanly"),
+                &author(Principal::claude()),
+                Trust::Agent,
+                None,
+                NOW,
+            )
+            .unwrap();
+            crate::sessions::index_turns(
+                &mut s,
+                &[crate::sessions::NewSessionTurn {
+                    harness: "claude".into(),
+                    session_id: "s1".into(),
+                    machine: "rack".into(),
+                    turn_index: 0,
+                    role: "ASSISTANT".into(),
+                    text: "Verified running systemd timers cleanly".into(),
+                    ts: NOW,
+                    dated: true,
+                }],
+                "rack",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE memories_fts; \
+                 DROP TABLE session_turns_fts; \
+                 CREATE VIRTUAL TABLE memories_fts USING fts5(text, tags, content='memories', content_rowid='id'); \
+                 CREATE VIRTUAL TABLE session_turns_fts USING fts5(text, content='session_turns', content_rowid='id'); \
+                 INSERT INTO memories_fts(memories_fts) VALUES('rebuild'); \
+                 INSERT INTO session_turns_fts(session_turns_fts) VALUES('rebuild'); \
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            // Confirm unicode61 does NOT stem before migration.
+            let pre: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '\"running\"'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pre, 0);
+        }
+
+        // Opening migrates v4 -> v5 with a .before-v5 backup and Porter FTS5.
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&path), 5);
+        assert_eq!(user_version(&dir.path().join("v4.db.before-v5")), 4);
+        assert_eq!(fts_ids(&store, "\"running\"").len(), 1);
+        assert_eq!(fts_ids(&store, "\"configuring\"").len(), 1);
+        let turn_matches: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM session_turns_fts WHERE session_turns_fts MATCH '\"runs\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(turn_matches, 1);
+
+        // Triggers remain active after migration and FTS5 integrity checks pass.
+        let new_id = store
+            .insert(
+                &new_memory("Streaming packets reliably"),
+                &author(Principal::claude()),
+                Trust::Agent,
+                None,
+                NOW + 1,
+            )
+            .unwrap();
+        assert_eq!(fts_ids(&store, "\"stream\""), vec![new_id]);
+        store
+            .conn()
+            .execute(
+                "UPDATE memories SET text = 'Bridging sockets' WHERE id = ?1",
+                [new_id],
+            )
+            .unwrap();
+        assert!(fts_ids(&store, "\"stream\"").is_empty());
+        assert_eq!(fts_ids(&store, "\"bridge\""), vec![new_id]);
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO memories_fts(memories_fts) VALUES('integrity-check'); \
+                 INSERT INTO session_turns_fts(session_turns_fts) VALUES('integrity-check');",
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2309,13 +2722,13 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(version(&Store::open(&path).unwrap()), 4);
+        assert_eq!(version(&Store::open(&path).unwrap()), 5);
         assert_eq!(
             version(&Store::open(&path).unwrap()),
-            4,
+            5,
             "reopening is fine"
         );
-        assert_eq!(version(&Store::open_in_memory().unwrap()), 4);
+        assert_eq!(version(&Store::open_in_memory().unwrap()), 5);
     }
 
     #[test]
@@ -2332,7 +2745,7 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
     }
 
     #[test]
@@ -2352,11 +2765,11 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
             err,
             Error::SchemaVersion {
                 found: 99,
-                expected: 4
+                expected: 5
             }
         ));
         let msg = err.to_string();
-        assert!(msg.contains("99") && msg.contains('4'), "{msg}");
+        assert!(msg.contains("99") && msg.contains('5'), "{msg}");
     }
 
     #[test]
@@ -2548,27 +2961,27 @@ CREATE TABLE IF NOT EXISTS purged_sessions (
         assert_eq!(user_version(&path), 2);
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&path), 4);
+        assert_eq!(user_version(&path), 5);
         assert!(store.sessions_page(None, 0, 10).unwrap().is_empty());
     }
 
     #[test]
-    fn a_version_5_database_is_refused() {
+    fn a_version_6_database_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v5.db");
+        let path = dir.path().join("v6.db");
         drop(Store::open(&path).unwrap());
         rusqlite::Connection::open(&path)
             .unwrap()
-            .pragma_update(None, "user_version", 5)
+            .pragma_update(None, "user_version", 6)
             .unwrap();
         assert!(matches!(
             Store::open(&path),
             Err(Error::SchemaVersion {
-                found: 5,
-                expected: 4
+                found: 6,
+                expected: 5
             })
         ));
-        assert_eq!(user_version(&path), 5, "a refused file is not restamped");
+        assert_eq!(user_version(&path), 6, "a refused file is not restamped");
     }
 
     #[test]
